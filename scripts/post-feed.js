@@ -114,11 +114,27 @@ async function uploadResumable(uploadUrl, token, filePath) {
   } finally { fs.closeSync(fd); }
 }
 
+// Ảnh bìa Reel: POST /{video_id}/thumbnails (source + is_preferred). Lỗi bìa KHÔNG làm hỏng bài đã đăng.
+async function setThumb(videoId, token, thumb) {
+  const fd = new FormData();
+  fd.append('is_preferred', 'true');
+  fd.append('access_token', token);
+  fd.append('source', new Blob([fs.readFileSync(thumb.path)], { type: /\.png$/i.test(thumb.name || '') ? 'image/png' : 'image/jpeg' }), thumb.name || 'bia.jpg');
+  return FB.call(`${FB.GRAPH}/${videoId}/thumbnails`, { method: 'POST', body: fd });
+}
+
 // Reel: 3 pha start → upload → finish. Video phải MP4 dọc 9:16, dài 3–90 giây.
-async function postReel(pageId, token, file, caption) {
+// thumb (tuỳ chọn): ảnh .jpg/.png đính cùng video ở ô "Ảnh/video" → đặt làm bìa Reel.
+async function postReel(pageId, token, file, caption, thumb) {
   const start = await FB.call(`${FB.GRAPH}/${pageId}/video_reels?upload_phase=start&access_token=${encodeURIComponent(token)}`, { method: 'POST' });
   if (!start.video_id || !start.upload_url) throw new Error('Reel start thiếu video_id/upload_url');
   await uploadResumable(start.upload_url, token, file.path);
+  // Bìa: thử trước khi finish (bài lên là có bìa); hỏng thì thử lại sau khi Facebook xử lý xong.
+  let bia = '', biaLoi = '';
+  if (thumb && thumb.path) {
+    try { await setThumb(start.video_id, token, thumb); bia = ' +bìa'; }
+    catch (e) { biaLoi = String(e.message || e).slice(0, 120); }
+  }
   await FB.call(`${FB.GRAPH}/${pageId}/video_reels`, {
     method: 'POST',
     body: new URLSearchParams({ upload_phase: 'finish', video_id: start.video_id, video_state: 'PUBLISHED', description: caption || '', access_token: token }),
@@ -134,8 +150,12 @@ async function postReel(pageId, token, file, caption) {
       if (phase === 'error') throw new Error('Facebook xử lý Reel lỗi: ' + JSON.stringify(st.status));
     } catch { /* đang xử lý, chờ tiếp */ }
   }
+  if (thumb && thumb.path && !bia) {
+    try { await setThumb(start.video_id, token, thumb); bia = ' +bìa'; }
+    catch (e) { bia = ' (bìa lỗi)'; L.log(`     ! bìa lỗi: ${biaLoi} | lần 2: ${String(e.message || e).slice(0, 120)}`); }
+  }
   if (permalink.startsWith('/')) permalink = 'https://www.facebook.com' + permalink;
-  return { objectId: start.video_id, permalink: permalink || `https://www.facebook.com/${start.video_id}` };
+  return { objectId: start.video_id, permalink: permalink || `https://www.facebook.com/${start.video_id}`, bia };
 }
 
 const postComment = (token, objectId, message) =>
@@ -220,6 +240,8 @@ const postComment = (token, objectId, message) =>
       : /ảnh|hình|image|photo/i.test(loai) ? 'image'
         : (atts.some(isVid) ? 'reel' : 'image');
     const files = kind === 'reel' ? [atts.find(isVid) || atts[0]] : atts.filter(a => isImg(a) || !isVid(a));
+    // Reel có kèm 1 ảnh (.jpg/.png) trong ô Ảnh/video → ảnh đó là bìa Reel.
+    const thumb = kind === 'reel' ? atts.find(a => isImg(a) && !isVid(a) && a !== files[0]) || null : null;
 
     L.log(`  >> ${id} | ${targets.length} Page (${targets.map(p => p.name).join(', ')})${unknown.length ? ` | ✖ ${unknown.length} Page không tra được` : ''} | ${kind} | ${files.length} file | "${caption.slice(0, 40).replace(/\n/g, ' ')}"`);
     if (DRY) {
@@ -247,6 +269,13 @@ const postComment = (token, objectId, message) =>
         await L.downloadMedia(tk, files[i].file_token, p, table);
         files[i].path = p; tmp.push(p);
       }
+      if (thumb && targets.length) {
+        try {
+          const p = path.join(os.tmpdir(), `fb_${id}_bia_${(thumb.name || 'bia.jpg').replace(/[^\w.]/g, '')}`);
+          await L.downloadMedia(tk, thumb.file_token, p, table);
+          thumb.path = p; tmp.push(p);
+        } catch (e) { L.log(`     ! không tải được ảnh bìa: ${String(e.message || e).slice(0, 100)} — đăng Reel không bìa`); }
+      }
 
       for (const pg of targets) {
         if (alreadyDone.has(pg.fbId)) {
@@ -261,14 +290,14 @@ const postComment = (token, objectId, message) =>
         }
         try {
           const res = kind === 'reel'
-            ? await postReel(pg.fbId, pg.token, files[0], caption)
+            ? await postReel(pg.fbId, pg.token, files[0], caption, thumb)
             : await postPhotos(pg.fbId, pg.token, files, caption);
 
           // Comment tự động — lỗi comment không được làm hỏng bài đã đăng.
-          let note = '';
+          let note = res.bia || '';
           if (cmt) {
-            try { await postComment(pg.token, res.objectId, cmt); note = ' +cmt'; }
-            catch (e) { note = ' (cmt lỗi)'; L.log(`     ! comment lỗi ở ${pg.name}: ${String(e.message || e).slice(0, 80)}`); }
+            try { await postComment(pg.token, res.objectId, cmt); note += ' +cmt'; }
+            catch (e) { note += ' (cmt lỗi)'; L.log(`     ! comment lỗi ở ${pg.name}: ${String(e.message || e).slice(0, 80)}`); }
           }
           links.set(pg.fbId, { name: pg.name, url: res.permalink });
           lines.push(`✔ ${pg.fbId} ${pg.name}: ${res.permalink}${note}`);
